@@ -61,6 +61,16 @@ jobs:
           fi
           echo "✅ Release tag validated: $TAG"
 
+      # Runs before anything is built or published (dry runs included): a version
+      # without a non-empty CHANGELOG.md section fails here instead of shipping an
+      # empty GitHub Release.
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          bash .github/scripts/extract-release-notes.sh \
+            --changelog CHANGELOG.md --version "$VERSION" --level 2 --output release-notes.md
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -99,16 +109,6 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           NPM_TAG: ${{ inputs.npm_tag }}
-
-      - name: Extract release notes from CHANGELOG.md
-        if: ${{ !inputs.dry_run }}
-        run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          awk "/^## \[${VERSION}\]/{found=1} found && /^## / && !/^## \[${VERSION}\]/{exit} found{print}" CHANGELOG.md > release-notes.md
-          if [ ! -s release-notes.md ]; then
-            echo "⚠️ No changelog section found for v${VERSION}"
-            echo "## [${VERSION}]" > release-notes.md
-          fi
 
       # A `next` publish is not the release users get by default, so the GitHub
       # release must not claim to be either — otherwise the two disagree.
