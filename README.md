@@ -219,6 +219,7 @@ await esbuild.build({
 - **RUM Views** — One view per main process instance
 - **RUM Errors** — Capture Node errors and crashes in main process, with sourcemap-ready stacks
 - **RUM Resources** — Capture RUM resources from main process network calls
+- **[beforeSend](#beforesend)** — Edit views and filter errors, resources and operation steps before storage
 - **Traces** — Capture traces for network calls, command execution, IPC messages on main process
 - **Renderer Events** — Capture RUM events from renderer processes via the browser SDK
 
@@ -399,7 +400,100 @@ nothing secret in them. See [Remote configuration](#remote-configuration).
 | `allowedWebViewHosts`         | `string[]`                               | No       | `[]`                     | Extra hostnames allowed for the renderer bridge (the window's own host is always allowed)                                                                                       |
 | `proxy`                       | `string`                                 | No       | —                        | Proxy URL to upload through instead of `site`. See [Self-hosted deployments](#self-hosted-deployments)                                                                          |
 | `normalizeStackPaths`         | `boolean`                                | No       | `true`                   | Rewrite stack frame paths to `app:///<path relative to the app root>`. See [Error stacks and sourcemaps](#error-stacks-and-sourcemaps)                                          |
+| `beforeSend`                  | `InitConfiguration['beforeSend']`        | No       | —                        | Synchronous [main-process event filter](#beforesend). Falsy values disable the callback.                                                                                        |
 | `correctPrewarmedViewTimings` | `boolean`                                | No       | `true`                   | Rebase FCP/LCP of pre-warmed windows onto the moment they became visible. See [Pre-warmed windows](#pre-warmed-windows)                                                         |
+
+### `beforeSend`
+
+Use `beforeSend` in the main process to inspect a detached copy of each assembled RUM event before
+it enters the session buffer, a batch file or an upload. Filtering a request changes its monitoring
+record only. The application still receives the actual response.
+
+```ts
+import { init, type BeforeSendEvent } from '@flashcatcloud/electron-sdk';
+
+const operationAliases = new Map([
+  ['upload', 'operation-1'],
+  ['download', 'operation-2'],
+]);
+
+function beforeSend(event: BeforeSendEvent) {
+  if (event.type === 'resource') {
+    if (event.resource.status_code === 404) return false;
+    try {
+      const url = new URL(event.resource.url);
+      url.searchParams.delete('token');
+      event.resource.url = url.toString();
+    } catch {
+      return false;
+    }
+  } else if (event.type === 'error') {
+    event.error.message = event.error.message.replace(/token=[^&\s]+/g, 'token=***');
+  } else if (event.type === 'vital') {
+    event.vital.name = operationAliases.get(event.vital.name) ?? event.vital.name;
+  }
+  return true;
+}
+
+const ready = await init({ ...config, beforeSend });
+```
+
+The callback receives one argument. You can read all captured fields, including `context`, the
+session and the request status code. Some tracers omit the query string. Edits apply only to this
+event and never change the SDK configuration or the next event.
+
+Choose a distinct alias for each operation and use it for both the start and end steps.
+For concurrent operations with the same name, give each run its own `operationKey` and pass
+that key again when the operation succeeds or fails.
+
+Wait for `init()` before making requests you want to track. The SDK skips spans exported before
+the main view is ready.
+
+| Event      | Writable strings in addition to `view.name` and `view.url`                                                                  |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `view`     | `service`, `version`                                                                                                        |
+| `resource` | `service`, `version`, `resource.url`                                                                                        |
+| `error`    | `service`, `version`, `error.message`, an existing JS `error.stack` and a nonblank `error.fingerprint` for non-crash errors |
+| `vital`    | Nonblank `vital.name`                                                                                                       |
+
+The SDK ignores `delete` and assignments of `null` or `undefined` to writable strings. For example,
+`delete event.error.stack` leaves the original stack frames in the batch. To keep the error but
+clear its JavaScript stack, use an empty string in `beforeSend`.
+
+```ts
+if (event.type === 'error' && event.error.is_crash !== true) {
+  event.error.stack = '';
+}
+```
+
+- Return `false` synchronously to drop a detail event. Views are retained even on `false`. A dropped
+  error does not release a session held by `sessionOnError`. Return `true` or nothing to keep edits.
+- Call `stopSession()` outside `beforeSend`. During the callback the SDK ignores synchronous calls
+  to `stopSession()` and logs a warning so the event keeps its session's sampling decision.
+- Call `addError()`, `startOperation()`, `succeedOperation()` and `failOperation()` outside `beforeSend`.
+  To prevent recursion, the SDK drops events reported synchronously inside the callback and warns
+  once per SDK instance. If you defer reporting until the callback returns, make sure the callback
+  skips those events so it doesn't report them again in a loop.
+- Keep `context` JSON-compatible. If it cannot be cloned, Browser Core normalizes it once for both
+  filtering and sending. Functions and symbols can become descriptive strings. Edits to the
+  callback's copy of `context` are ignored. Check each value's type before using it.
+- Use ASCII letters, digits, `_`, `.`, `@`, `$` and `-` in operation names. The operation API logs
+  names with unsupported characters before `beforeSend` runs, so keep sensitive data out of names.
+  If a replacement contains unsupported characters, the SDK warns without printing the replacement
+  and sends it to the backend, which may reject it.
+- Only valid edits to the fields above are applied. Changing a JS error message also updates the
+  matching stack prefix unless you supply a different valid stack. Native crash stacks and
+  fingerprints are read-only. The next launch processes each recovered crash using its own callback.
+  When you drop a crash, the SDK records that decision before deleting the dump. If deletion
+  fails, later launches use that record to retry cleanup without reporting the crash.
+  If both recording the decision and deleting the dump fail, a later launch can process it again.
+- Falsy options disable the callback. A truthy non-function produces an error at invocation time.
+  Throws and returned promises keep valid synchronous edits. The SDK ignores asynchronous results
+  and handles rejected promises to prevent another error event.
+- **Redaction can fail open.** An invalid callback, a copy failure, an invalid edit or an exception
+  can leave the original value in the batch. Catch redaction failures and return `false` for details.
+  The callback cannot scrub existing batches or the original Electron minidump.
+- Renderer events use Browser SDK's `beforeSend`. The main process skips them when forwarding.
 
 ### Sampling
 
@@ -430,10 +524,10 @@ the bridge: the main process decides, and its rate is what every event reports.
   `init()` that ends the process synchronously pre-empts the SDK's: nothing of that error is seen.
 - A session that ends without an error is thrown away whole, late events included.
 
-Only errors the application reports count: an error a renderer's `beforeSend` dropped, or one the
-SDK reports about itself, does not. A native crash counts too: it is reported on the next launch,
-when the session's held events are long gone, so the crash comes with the view it happened in and
-nothing before it.
+Only retained application errors count. Errors dropped by either process's `beforeSend` and SDK
+telemetry errors cannot release the session. A retained native crash counts too. It is reported on
+the next launch, when the session's held events are long gone, so the crash comes with the view it
+happened in and nothing before it.
 
 Such a session reports `session.sampled_for_error: true` on its views and a
 `_dd.configuration.session_sample_rate` of `0` on every RUM event, so that it is counted as itself

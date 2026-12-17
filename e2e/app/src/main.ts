@@ -3,6 +3,7 @@ import { app, BrowserWindow, ipcMain, net } from 'electron';
 import * as http from 'node:http';
 import * as fs from 'node:fs';
 import { join } from 'node:path';
+import tracer from 'dd-trace';
 import {
   init,
   addError,
@@ -20,6 +21,7 @@ import {
   type User,
   type FeatureOperationOptions,
   type InitConfiguration,
+  type BeforeSendEvent,
 } from '@flashcatcloud/electron-sdk';
 
 const isDebugMode = process.env.PWDEBUG === '1';
@@ -67,6 +69,25 @@ function startRendererHttpServer(): Promise<number> {
   });
 }
 
+// Force an HTTP span to be exported while the view history is loading. Flushing here avoids
+// racing the exporter's timer against init on a fast machine.
+async function initWithStartupRequest(config: InitConfiguration, url: string) {
+  const readFile = fs.promises.readFile;
+  fs.promises.readFile = (async (...args: Parameters<typeof readFile>) => {
+    if (typeof args[0] === 'string' && args[0].endsWith('_dd_view_history')) {
+      const response = await fetch(url);
+      await response.text();
+      await _flushTransport();
+    }
+    return readFile(...args);
+  }) as typeof readFile;
+  try {
+    return await init(config);
+  } finally {
+    fs.promises.readFile = readFile;
+  }
+}
+
 void app.whenReady().then(async () => {
   const config = getConfiguration();
   const initMode = getInitMode();
@@ -86,7 +107,28 @@ void app.whenReady().then(async () => {
   }
 
   if (initMode !== 'skip') {
-    console.log('SDK initialized:', await init(config));
+    const url = process.env.FC_STARTUP_REQUEST_URL;
+    console.log('SDK initialized:', url ? await initWithStartupRequest(config, url) : await init(config));
+  }
+
+  // The stock HTTP plugin omits the query. Exercise a customer's full URL tag on the
+  // real client span in both test groups so a missing token alone cannot pass the test.
+  if (process.env.FC_INCLUDE_TEST_QUERY === '1' && config.proxy) {
+    // tracer.use replaces the HTTP configuration. Keep the SDK's exclusion for the fixture's intake origin.
+    const intakeOrigin = new URL(config.proxy).origin;
+    tracer.use('http', {
+      client: {
+        blocklist: (uri) => URL.canParse(uri) && new URL(uri).origin === intakeOrigin,
+        hooks: {
+          request(span, req) {
+            const host = req?.getHeader('host');
+            if (typeof host === 'string' && req?.path.startsWith('/status/200?')) {
+              span?.setTag('http.url', `http://${host}${req.path}`);
+            }
+          },
+        },
+      },
+    });
   }
 
   ipcMain.handle('generateTelemetryErrors', (_event, count: number) => {
@@ -335,7 +377,57 @@ function getInitMode(): 'await' | 'race' | 'skip' {
 
 function getConfiguration(): InitConfiguration {
   if (process.env.FC_ELECTRON_SDK_CONFIG) {
-    return JSON.parse(process.env.FC_ELECTRON_SDK_CONFIG) as InitConfiguration;
+    const config = JSON.parse(process.env.FC_ELECTRON_SDK_CONFIG) as InitConfiguration;
+    if (process.env.FC_BEFORE_SEND === 'redact') config.beforeSend = redact;
+    if (process.env.FC_BEFORE_SEND === 'discard') config.beforeSend = () => false;
+    if (process.env.FC_BEFORE_SEND === 'discard-locked-crash') {
+      // Simulate a locked Crashpad file for this launch only. The marker uses real disk I/O.
+      const unlink = fs.promises.unlink;
+      fs.promises.unlink = async (file) => {
+        if (typeof file === 'string' && file.endsWith('.dmp')) {
+          throw Object.assign(new Error('locked dump'), { code: 'EPERM' });
+        }
+        return unlink(file);
+      };
+      config.beforeSend = () => false;
+    }
+    if (process.env.FC_BEFORE_SEND === 'stop-session') {
+      config.beforeSend = (event) => {
+        if (event.type !== 'vital') return;
+        stopSession();
+        event.vital.name = 'edited';
+      };
+    }
+    if (process.env.FC_BEFORE_SEND === 'reject') {
+      // @ts-expect-error JavaScript callers can supply async callbacks despite the synchronous API.
+      config.beforeSend = async (event: BeforeSendEvent) => {
+        if (event.type !== 'vital') return;
+        event.vital.name = 'synchronous';
+        await Promise.resolve();
+        event.vital.name = 'late';
+        throw new Error('rejected beforeSend');
+      };
+    }
+    return config;
   }
   throw new Error('FC_ELECTRON_SDK_CONFIG environment variable is not set');
+}
+
+function redact(event: BeforeSendEvent) {
+  if (event.type === 'resource') {
+    if (event.resource.status_code === 404) return false;
+    event.service = 'network';
+    event.version = '2.0.0';
+    const url = new URL(event.resource.url);
+    url.searchParams.delete('token');
+    event.resource.url = url.toString();
+  } else if (event.type === 'error') {
+    event.error.message = event.error.is_crash ? 'redacted crash' : 'redacted error';
+  } else if (event.type === 'vital') {
+    event.vital.name = 'anonymous-operation';
+  } else if (event.type === 'view') {
+    event.view.name = 'main-view';
+    return false;
+  }
+  return true;
 }

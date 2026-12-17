@@ -6,6 +6,7 @@ import * as http from 'node:http';
  * which accepts the request and never answers it.
  */
 export class TestServer {
+  lastRequestUrl?: string;
   private server: http.Server | null = null;
   private port = 0;
   // Sockets held open by `/hang` requests. `server.close()` waits for every connection to end, so
@@ -15,7 +16,9 @@ export class TestServer {
   async start(): Promise<number> {
     return new Promise((resolve, reject) => {
       this.server = http.createServer((req, res) => {
-        const match = req.method === 'GET' && req.url ? /^\/status\/(\d+)$/.exec(req.url) : null;
+        this.lastRequestUrl = req.url;
+        const pathname = req.url && new URL(req.url, 'http://127.0.0.1').pathname;
+        const match = req.method === 'GET' && pathname ? /^\/status\/(\d+)$/.exec(pathname) : null;
         if (match) {
           const status = Number(match[1]);
           res.writeHead(status, { 'Content-Type': 'application/json' });

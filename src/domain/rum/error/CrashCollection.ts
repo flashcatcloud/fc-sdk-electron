@@ -1,16 +1,20 @@
+import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
-import { elapsed, generateUUID, toServerDuration, type TimeStamp } from '@flashcatcloud/browser-core';
+import { DISCARDED, elapsed, generateUUID, toServerDuration, type TimeStamp } from '@flashcatcloud/browser-core';
 import { app, crashReporter } from 'electron';
-import { EventFormat, EventKind, EventManager, EventSource } from '../../../event';
+import { EventFormat, EventKind, EventManager, EventSource, type RawRumEvent } from '../../../event';
 import type { CrashReport } from '../../../wasm';
 import type { RawRumError, RawRumView } from '../rawRumData.types';
+import type { Assembly } from '../../../assembly';
 import { type SessionManager, type SessionRecord, TrackingType, withholdsEvents } from '../../session';
 import type { MainView } from '../view';
 import type { RumErrorEvent } from '../rumEvent.types';
 import { displayError, displayInfo } from '../../../tools/display';
 import { addError, monitor } from '../../telemetry';
 import { toIntakeTimeStamp } from '../../../tools/intakeTimeStamp';
+
+const CRASH_MESSAGE = 'Application crashed';
 
 /**
  * Collect RUM error events for native crashes.
@@ -29,17 +33,19 @@ export class CrashCollection {
     >,
     private readonly findView: (startTime: TimeStamp) => MainView | undefined,
     /** Resolves once everything handed to the transport so far is in a batch file. */
-    private readonly writtenToDisk: () => Promise<void>
+    private readonly writtenToDisk: () => Promise<void>,
+    private readonly prepareCrash?: Assembly['assembleMainRumEvent']
   ) {}
 
   static start(
     eventManager: EventManager,
     sessionManager: Pick<SessionManager, 'findSession' | 'drawSession' | 'getSession' | 'setSessionHasError'>,
     findView: (startTime: TimeStamp) => MainView | undefined,
-    writtenToDisk: () => Promise<void>
+    writtenToDisk: () => Promise<void>,
+    prepareCrash?: Assembly['assembleMainRumEvent']
   ): CrashCollection {
     crashReporter.start({ uploadToServer: false, ignoreSystemCrashHandler: true });
-    const collection = new CrashCollection(eventManager, sessionManager, findView, writtenToDisk);
+    const collection = new CrashCollection(eventManager, sessionManager, findView, writtenToDisk, prepareCrash);
     // TODO(RUM-15046): wait for app to be stable (electron + browser windows)
     void app.whenReady().then(monitor(() => collection.processCrashFiles()));
     return collection;
@@ -63,7 +69,8 @@ export class CrashCollection {
       // reports any append that failed since the last one, not this report's alone, so a kept
       // dump may be one whose report did land — and the crash is then reported twice. A duplicate
       // is preferred over losing it.
-      let reportWritten = true;
+      let keepDump = false;
+      let discardMarker: string | undefined;
       try {
         const fileStat = await fs.stat(filePath);
         // birthtimeMs can be 0 on Linux (ext4), fall back to mtimeMs.
@@ -71,32 +78,65 @@ export class CrashCollection {
         // see `toIntakeTimeStamp` for what an unrounded one costs.
         const crashTime = toIntakeTimeStamp(fileStat.birthtimeMs || fileStat.mtimeMs);
         const bytes = new Uint8Array(await fs.readFile(filePath));
+        // Crashpad can move dumps. Identify the contents, and keep the decision outside the
+        // dump directory so a locked file cannot undo a previous launch's beforeSend filter.
+        const digest = createHash('sha256').update(bytes).digest('hex');
+        const marker = path.join(app.getPath('userData'), '_fc_discarded_crash_' + digest);
+        try {
+          await fs.access(marker);
+          discardMarker = marker;
+          continue;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            // An unreadable decision is not permission to send. Retry the check next launch.
+            keepDump = true;
+            throw error;
+          }
+        }
         const crashReport = await processMinidump(bytes);
 
-        const session = this.sessionManager.findSession(crashTime);
-        const { viewId, drawnSession } = session
-          ? { viewId: this.releaseWithheldSession(session, crashTime), drawnSession: undefined }
-          : this.startSessionForCrash(crashTime);
-        this.eventManager.notify({
+        const historical = this.sessionManager.findSession(crashTime);
+        const session = historical ?? this.sessionManager.drawSession();
+        if (this.prepareCrash && session.trackingType === TrackingType.NOT_TRACKED) continue;
+
+        const view = historical ? this.findView(crashTime) : { id: generateUUID(), startTime: crashTime };
+        // An ended withheld session normally rejects late events. Preview its released state
+        // on a copy so a filtered crash has no effect on history or the current session.
+        const released = withholdsEvents(session) ? { ...session, hasError: true } : session;
+        const raw: RawRumEvent = {
           kind: EventKind.RAW,
           source: EventSource.MAIN,
           format: EventFormat.RUM,
-          data: buildCrashErrorEvent(crashReport, crashTime, viewId),
+          data: buildCrashErrorEvent(crashReport, crashTime, view?.id ?? generateUUID()),
           startTime: crashTime,
-          session: drawnSession,
-        });
+          session: historical ? undefined : released,
+        };
+        const report = this.prepareCrash ? this.prepareCrash({ ...raw, session: released }) : raw;
+        if (report === DISCARDED) {
+          // Persist the decision before deletion. Even if the write fails, still try unlink.
+          await fs.writeFile(marker, '', { flag: 'wx' });
+          discardMarker = marker;
+          continue;
+        }
+
+        if (historical) {
+          this.releaseWithheldSession(historical, crashTime, view);
+        } else if (view) {
+          this.emitCrashView(view, crashTime, released);
+        }
+        this.eventManager.notify(report);
         try {
           await this.writtenToDisk();
         } catch (error) {
-          reportWritten = false;
+          keepDump = true;
           throw error;
         }
       } catch (error) {
         addError(error);
         displayError('Failed to process crash dump:', filePath, error);
       } finally {
-        if (reportWritten) {
-          await discardCrashFile(filePath);
+        if (!keepDump) {
+          await discardCrashFile(filePath, discardMarker);
         }
       }
     }
@@ -114,16 +154,9 @@ export class CrashCollection {
    * This is all the history such a crash gets: keeping the withheld buffer on disk instead would
    * cost a session that never errors constant writes. When the view itself is gone from the
    * history, the session is still released and the crash goes alone.
-   *
-   * Returns the view the crash goes under: the one it happened in — or, when that view is gone from
-   * the history, one of its own: a session must not lose its crash for want of a container.
    */
-  private releaseWithheldSession(session: SessionRecord, crashTime: TimeStamp): string {
-    const view = this.findView(crashTime);
-    const viewId = view?.id ?? generateUUID();
-    if (!withholdsEvents(session)) {
-      return viewId;
-    }
+  private releaseWithheldSession(session: SessionRecord, crashTime: TimeStamp, view: MainView | undefined): void {
+    if (!withholdsEvents(session)) return;
     const current = this.sessionManager.getSession();
     if (!(current.status === 'active' && current.id === session.id)) {
       // A session that is over has nothing held for it, so the view and the crash go straight to
@@ -133,46 +166,20 @@ export class CrashCollection {
       // a crash of this launch that the view had reached the batch when it had not.
       this.sessionManager.setSessionHasError(session.id, crashTime);
     }
-    if (view) {
-      this.eventManager.notify({
-        kind: EventKind.RAW,
-        source: EventSource.MAIN,
-        format: EventFormat.RUM,
-        data: buildMainViewEvent(view, crashTime),
-        startTime: view.startTime,
-        userContextTime: crashTime,
-      });
-    }
-    return viewId;
+    if (view) this.emitCrashView(view, crashTime);
   }
 
-  /**
-   * A crash with no session in force at its time happened while the application was still running
-   * but its session had ended — expired for inactivity, say, with the application idle in the tray —
-   * and before any activity renewed it. The crash is itself the activity that would have renewed it,
-   * so it is reported as the first thing of a session started at the crash: drawn as a renewal would
-   * draw it, under the sampling in force now, with a view of its own that the backend builds the
-   * session from. It is never the ended session's, whose draw and timeline it is not part of.
-   *
-   * A session kept by `sessionOnError` comes released, since the crash is its error and there is
-   * nothing held to wait for; one the draw did not keep is discarded at assembly, crash included.
-   * The session lives in these two events only: the current session, its file and the history are
-   * not touched.
-   */
-  private startSessionForCrash(crashTime: TimeStamp): { viewId: string; drawnSession: SessionRecord } {
-    const drawn = this.sessionManager.drawSession();
-    const drawnSession = drawn.trackingType === TrackingType.TRACKED_ON_ERROR ? { ...drawn, hasError: true } : drawn;
-    const view: MainView = { id: generateUUID(), startTime: crashTime };
+  /** A crash outside session history gets its own temporary session and view, never persisted as current. */
+  private emitCrashView(view: MainView, crashTime: TimeStamp, session?: SessionRecord): void {
     this.eventManager.notify({
       kind: EventKind.RAW,
       source: EventSource.MAIN,
       format: EventFormat.RUM,
       data: buildMainViewEvent(view, crashTime),
-      startTime: crashTime,
+      startTime: view.startTime,
       userContextTime: crashTime,
-      session: drawnSession,
+      session,
     });
-    return { viewId: view.id, drawnSession };
   }
 }
 
@@ -204,12 +211,21 @@ function buildMainViewEvent(view: MainView, crashTime: TimeStamp): RawRumView {
  * retried forever, let the crash dump directory grow without bound, and make
  * each startup slower since every dump loads the WASM processor.
  */
-async function discardCrashFile(filePath: string): Promise<void> {
+async function discardCrashFile(filePath: string, discardMarker?: string): Promise<void> {
   try {
     await fs.unlink(filePath);
   } catch (error) {
     addError(error);
     displayError('Failed to delete crash dump:', filePath, error);
+    return;
+  }
+  if (discardMarker) {
+    try {
+      await fs.unlink(discardMarker);
+    } catch (error) {
+      addError(error);
+      displayError('Failed to delete crash discard marker:', error);
+    }
   }
 }
 
@@ -264,7 +280,7 @@ function buildCrashErrorEvent(crashReport: CrashReport, crashTime: TimeStamp, vi
     view: { id: viewId },
     error: {
       id: generateUUID(),
-      message: 'Application crashed',
+      message: CRASH_MESSAGE,
       source: 'source',
       handling: 'unhandled',
       is_crash: true,

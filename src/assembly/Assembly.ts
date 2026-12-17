@@ -1,10 +1,11 @@
 import { combine, DISCARDED, timeStampNow, TimeStamp } from '@flashcatcloud/browser-core';
 import type { RecursivePartial } from '../tools/coreCompat';
 import { EventFormat, EventKind, EventManager, EventSource, EventTrack, type RawEvent, ServerEvent } from '../event';
-import type { RawRumEvent } from '../event';
+import type { RawRumEvent, ServerRumEvent } from '../event';
 import type { FormatHooks } from './hooks';
 import { resolveEventUser, type User } from '../domain/UserContext';
 import { RumEvent } from '../domain/rum';
+import type { BeforeSendProcessor } from '../domain/BeforeSendProcessor';
 import { TelemetryEvent } from '../domain/telemetry';
 
 /**
@@ -27,7 +28,8 @@ export class Assembly {
      * Identity in force at an event's start time — see `UserContext`. Defaults to "never anyone",
      * so a caller that does not wire it up leaves renderer events exactly as they arrived.
      */
-    private getUser: (startTime: TimeStamp) => User | undefined = () => undefined
+    private getUser: (startTime: TimeStamp) => User | undefined = () => undefined,
+    private readonly beforeSend?: BeforeSendProcessor
   ) {
     this.eventManager.registerHandler<RawEvent>({
       canHandle: (event) => event.kind === EventKind.RAW,
@@ -131,34 +133,31 @@ export class Assembly {
     return { ...data, usr } as RumEvent;
   }
 
-  /**
-   * Main-process events are assembled by combining raw data with the full
-   * hook chain (commonContext, session, view), producing a complete
-   * ServerEvent ready for transport.
-   */
-  private assembleMainProcessEvent(event: RawEvent): ServerEvent | DISCARDED {
-    const startTime = event.startTime ?? timeStampNow();
+  /** Assemble without publishing so a recovered crash can be filtered before releasing its session. */
+  readonly assembleMainRumEvent = (event: RawRumEvent): ServerRumEvent | DISCARDED => {
+    const hookResult = this.hooks.triggerRum({
+      eventType: event.data.type,
+      startTime: event.startTime ?? timeStampNow(),
+      userContextTime: event.userContextTime,
+      viewId: (event.data as { view?: { id?: string } }).view?.id,
+      session: event.session,
+    });
+    if (hookResult === DISCARDED) return DISCARDED;
 
+    const data = assembleData<RumEvent>(event.data, hookResult);
+    // Filter before notifying view counters and the sessionOnError buffer.
+    const processed = this.beforeSend ? this.beforeSend.process(data) : data;
+    if (processed === DISCARDED) return DISCARDED;
+    return { kind: EventKind.SERVER, track: EventTrack.RUM, source: EventSource.MAIN, data: processed };
+  };
+
+  private assembleMainProcessEvent(event: RawEvent): ServerEvent | DISCARDED {
     if (event.format === EventFormat.RUM) {
-      const hookResult = this.hooks.triggerRum({
-        eventType: event.data.type,
-        startTime,
-        userContextTime: event.userContextTime,
-        viewId: (event.data as { view?: { id?: string } }).view?.id,
-        session: event.session,
-      });
-      if (hookResult !== DISCARDED) {
-        return {
-          kind: EventKind.SERVER,
-          track: EventTrack.RUM,
-          source: EventSource.MAIN,
-          data: assembleData<RumEvent>(event.data, hookResult),
-        };
-      }
+      return this.assembleMainRumEvent(event);
     }
 
     if (event.format === EventFormat.TELEMETRY) {
-      const hookResult = this.hooks.triggerTelemetry({ startTime });
+      const hookResult = this.hooks.triggerTelemetry({ startTime: event.startTime ?? timeStampNow() });
       if (hookResult !== DISCARDED) {
         return {
           kind: EventKind.SERVER,

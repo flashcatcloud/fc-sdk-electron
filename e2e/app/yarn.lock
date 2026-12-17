@@ -836,6 +836,7 @@ __metadata:
   dependencies:
     "@flashcatcloud/browser-rum": "npm:0.0.7"
     "@flashcatcloud/electron-sdk": "portal:../.."
+    dd-trace: "npm:5.103.0"
     electron: "npm:41.1.0"
     esbuild: "npm:0.27.3"
     typescript: "npm:5.9.3"

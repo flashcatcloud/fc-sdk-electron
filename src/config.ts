@@ -6,6 +6,7 @@ import {
   isPercentage,
 } from '@flashcatcloud/browser-core';
 import { displayError, displayWarn } from './tools/display';
+import type { RumErrorEvent, RumResourceEvent, RumViewEvent, RumVitalOperationStepEvent } from './domain/rum';
 
 /**
  * Intake host used when `site` is omitted.
@@ -33,6 +34,27 @@ export const BatchUploadFrequencies = {
 export type BatchSize = 'SMALL' | 'MEDIUM' | 'LARGE';
 export type UploadFrequency = 'RARE' | 'NORMAL' | 'FREQUENT';
 
+type DeepReadonly<T> = T extends object ? { readonly [K in keyof T]: DeepReadonly<T[K]> } : T;
+
+// Start with the generated event's read-only fields, then expose just the writable paths.
+type WithView<T> = DeepReadonly<T> & { readonly view: { name?: string; url: string } };
+type WithService<T> = WithView<T> & { service?: string; version?: string };
+
+/**
+ * A detached copy of one assembled main-process RUM event.
+ * Deleting a writable string or assigning `null` or `undefined` leaves its value in place.
+ */
+export type BeforeSendEvent =
+  | WithService<RumViewEvent>
+  | (WithService<RumResourceEvent> & { readonly resource: { url: string } })
+  | (WithService<RumErrorEvent> & {
+      readonly error: { message: string } & (
+        | { readonly is_crash: true }
+        | { readonly is_crash?: false; stack?: string; fingerprint?: string }
+      );
+    })
+  | (WithView<RumVitalOperationStepEvent> & { readonly vital: { name: string } });
+
 export interface InitConfiguration {
   /** Intake host, used verbatim. Defaults to {@link DEFAULT_SITE}. */
   site?: string;
@@ -42,6 +64,16 @@ export interface InitConfiguration {
   applicationId: string;
   env?: string;
   version?: string;
+  /**
+   * Synchronously edit a main-process event before buffering or writing it to disk.
+   * To clear an existing JavaScript stack, set `event.error.stack = ''` on a non-crash error.
+   * The SDK ignores `delete`, `null` and `undefined` for writable strings.
+   * Return false to discard a detail event (including a crash recovered at startup).
+   * Views are retained. Throws and promises keep valid synchronous edits, so return
+   * false explicitly if a redaction fails. Renderer events use the browser SDK's callback.
+   * Synchronous stopSession() calls inside this callback are ignored with a warning.
+   */
+  beforeSend?: (event: BeforeSendEvent) => boolean | void;
   /**
    * Percentage of sessions collected (0–100). Defaults to `100`. Drawn once per session, in the main
    * process, and it applies to the renderer events that reach it over the bridge too.
@@ -121,6 +153,7 @@ export interface InitConfiguration {
 }
 
 export interface Configuration {
+  beforeSend?: InitConfiguration['beforeSend'];
   site: string;
   service: string;
   clientToken: string;
@@ -281,6 +314,8 @@ export function buildConfiguration(initConfig: InitConfiguration): Configuration
     service,
     clientToken,
     applicationId,
+    // Like Browser, ignore falsy options and handle invocation errors at event time.
+    beforeSend: initConfig.beforeSend || undefined,
     env: validateOptionalString(initConfig.env),
     version: validateOptionalString(initConfig.version),
     proxy,

@@ -42,6 +42,12 @@ const HOST_ENV_ALLOWLIST = [
   'PWDEBUG',
 ];
 
+type TestConfiguration = Partial<InitConfiguration> & {
+  beforeSendScenario?: 'redact' | 'discard' | 'discard-locked-crash' | 'reject' | 'stop-session';
+  includeTestQuery?: boolean;
+  startupRequestUrl?: string;
+};
+
 export interface TestFixtures {
   electronApp: ElectronApplication;
   window: Page;
@@ -50,7 +56,7 @@ export interface TestFixtures {
   testServer: TestServer;
   rumBrowserSdk: Record<string, unknown> | null;
   /** Merged over the SDK configuration every scenario starts from. */
-  sdkConfig: Partial<InitConfiguration>;
+  sdkConfig: TestConfiguration;
   /** What the fake config endpoint answers from the first request on. Unset: nothing published. */
   remoteConfig: RemoteConfigBehaviour | undefined;
 }
@@ -115,7 +121,7 @@ async function launchApp(
   userDataDir: string,
   rumBrowserSdk: Record<string, unknown> | null = null,
   initMode: InitMode = 'await',
-  sdkConfig: Partial<InitConfiguration> = {}
+  sdkConfig: TestConfiguration = {}
 ): Promise<ElectronApplication> {
   const env: Record<string, string> = { FC_ELECTRON_SDK_INIT_MODE: initMode };
   for (const key of HOST_ENV_ALLOWLIST) {
@@ -125,6 +131,11 @@ async function launchApp(
     }
   }
 
+  // JSON cannot carry the callback. The fixture app installs it by name.
+  const { beforeSendScenario, includeTestQuery, startupRequestUrl, ...options } = sdkConfig;
+  if (beforeSendScenario) env.FC_BEFORE_SEND = beforeSendScenario;
+  if (includeTestQuery) env.FC_INCLUDE_TEST_QUERY = '1';
+  if (startupRequestUrl) env.FC_STARTUP_REQUEST_URL = startupRequestUrl;
   const electronSdkConfig: InitConfiguration = {
     // `site` is deliberately omitted: it is optional and resolves to DEFAULT_SITE. Leaving it out
     // keeps the default-resolution path under test. It is unused here anyway — `proxy` decides
@@ -143,7 +154,7 @@ async function launchApp(
     telemetrySampleRate: 100,
     defaultPrivacyLevel: 'mask',
     allowedWebViewHosts: [],
-    ...sdkConfig,
+    ...options,
   };
   env.FC_ELECTRON_SDK_CONFIG = JSON.stringify(electronSdkConfig);
 
@@ -178,7 +189,7 @@ export async function launchAppManually(
   intake: Intake,
   userDataDir: string,
   initMode: InitMode = 'await',
-  sdkConfig: Partial<InitConfiguration> = {}
+  sdkConfig: TestConfiguration = {}
 ): Promise<{ electronApp: ElectronApplication; window: Page; mainPage: MainPage }> {
   const electronApp = await launchApp(intake, userDataDir, null, initMode, sdkConfig);
   const { window } = await waitForWindowLoaded(electronApp);

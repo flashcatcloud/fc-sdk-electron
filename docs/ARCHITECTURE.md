@@ -66,6 +66,7 @@ flowchart LR
     subgraph Assembly
         HOOKS{Format Hooks}
         COMBINE[combine]
+        BS{beforeSend}
     end
 
     subgraph "Hook Providers"
@@ -87,7 +88,10 @@ flowchart LR
     SC -. "session.id, sampling" .-> HOOKS
     VC -. "view.id, view.name, ..." .-> HOOKS
     HOOKS --> COMBINE
-    COMBINE -- "ServerEvent (RUM)" --> WB
+    COMBINE -- "Main-process RUM" --> BS
+    BS -- "false (non-view)" --> DROP[DISCARDED]
+    BS -- "kept / no callback" --> WB
+    COMBINE -- "Renderer RUM" --> WB
     COMBINE -- "ServerEvent (telemetry)" --> BM
     WB -- "released / not withheld" --> BM
     BM --> BP
@@ -95,6 +99,9 @@ flowchart LR
     BP -. "write" .-> DISK[Disk]
     BC -. "read" .-> DISK[Disk]
     BC -. "send" .-> INT[HTTP intake]
+
+    style BS fill:#fff3cd,stroke:#b7791f,color:#563700
+    style DROP fill:#fce8e6,stroke:#d93025,color:#861f19
 ```
 
 ### Sampling and withheld sessions
@@ -151,6 +158,36 @@ See `src/event/` and `src/domain/assembly.ts`.
 
 The `Assembly` handler transforms `RawEvent` into `ServerEvent` by enriching raw data with contextual properties via format hooks.
 
+#### Event filtering (`beforeSend`)
+
+For sampled main-process RUM events, `Assembly` runs `BeforeSendProcessor` after assembling
+the event and before notifying view counters and `WithheldEventBuffer`. The callback receives one
+detached copy. The processor reads only the [allowed strings](../README.md#beforesend)
+using the original event type and crash flag. A synchronous `false` on a detail maps to `DISCARDED`.
+Views survive a `false` return. Renderer forwarding, telemetry and batch retries bypass the callback.
+
+Throws keep valid edits. A rejected promise is handled to prevent the main process's
+`unhandledRejection` listener from collecting a new error. Processing never waits for a promise.
+Synchronous reentry drops nested details and passes nested views through unchanged. While the
+processor is running, `stopSession()` warns and returns so the buffer cannot settle the session
+between assembly and collection. Diagnostics omit the event and the exception.
+
+If `structuredClone` fails and the event has a `context`, the processor uses Browser Core's
+`sanitize` to normalize that context once. The callback gets a detached copy of the normalized
+event. The buffer and batch use the same snapshot, so serialization cannot invoke a custom
+`toJSON` again. A context that normalizes to a primitive or array is omitted. If copying still
+fails, the processor skips the callback and keeps the original event.
+
+When filtering native crashes, `CrashCollection` resolves the session and view once. It calls
+`assembleMainRumEvent` with a temporary copy of the released session so an ended, withheld session
+can be evaluated without changing history. A discarded crash produces no view and releases nothing.
+Before deleting a filtered dump, the SDK writes an empty `_fc_discarded_crash_<sha256>` file in
+`userData`. Every launch checks the hash of the dump bytes before parsing, even without a callback.
+A match retries deletion only. The marker is removed after the dump. A failed marker lookup
+defers processing. If both the marker write and dump deletion fail, the decision cannot survive a restart.
+For a retained crash, the collection performs the usual release, sends any required view through its
+own callback, then publishes the prepared error once. A failed batch write keeps the dump for retry.
+
 #### Format Hooks
 
 `createFormatHooks()` creates per-format hook pairs (`registerRum`/`triggerRum`, `registerTelemetry`/`triggerTelemetry`). Each hook callback can return:
@@ -201,7 +238,10 @@ This entry point initializes dd-trace with the `electron` exporter and silently 
 
 The SDK's own uploads are kept out of the data it collects at the **instrumentation** layer: `Tracing` passes dd-trace a `blocklist` matching the intake origin, and every path that produces an outbound HTTP span (`node:http`/`https`, global `fetch`, Electron `net.request`) derives from `HttpClientPlugin`, which applies it before recording. A blocked request produces no span at all, so it cannot become a resource event and generate the next upload. The origin comparison includes the **port**, which is what makes it correct when the intake shares a host with the application's own services.
 
-dd-trace's `electron` exporter publishes normalized spans to a Node.js diagnostics channel (`datadog:apm:electron:export`) instead of sending them to a local Datadog Agent. The `SpanProcessor` subscribes to this channel and:
+dd-trace's `electron` exporter publishes normalized spans to a Node.js diagnostics channel
+(`datadog:apm:electron:export`). `SpanProcessor` subscribes after `RumCollection.start()` installs
+the view hooks. Earlier exports are skipped so no resource reaches `beforeSend` without a view.
+For each exported trace, the processor performs four steps.
 
 1. **Filters** SDK-internal requests, as a second line of defense behind the blocklist above
 2. **Enriches** all spans with electron context (application, session, view)
@@ -340,6 +380,7 @@ The `copyPackageTree` function in the Vite and Webpack plugins walks only the `d
 `InitConfiguration` (user API) → `buildConfiguration()` → `Configuration` (internal, validated).
 
 - **Required fields** (e.g. `clientToken`): validation returns `undefined` to signal initialization should abort — no exceptions thrown.
-- **Optional fields** (e.g. `env`): invalid values silently fall back to `undefined`.
+- **Optional fields** such as `env` can fall back to `undefined`. Falsy `beforeSend` values disable the callback.
+  A truthy non-function is handled like a thrown callback at invocation time.
 
 See `src/config.ts`.

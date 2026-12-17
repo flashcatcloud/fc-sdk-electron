@@ -4,7 +4,7 @@ let resolveWhenReady: () => void;
 
 vi.mock('electron', () => ({
   app: {
-    getPath: vi.fn(() => '/mock/crash/dumps'),
+    getPath: vi.fn((name: string) => (name === 'userData' ? '/mock/user' : '/mock/crash/dumps')),
     getName: vi.fn(() => 'TestApp'),
     whenReady: vi.fn(
       () =>
@@ -21,6 +21,7 @@ vi.mock('electron', () => ({
 vi.mock('../../../tools/display', () => ({
   displayError: vi.fn(),
   displayInfo: vi.fn(),
+  displayWarn: vi.fn(),
 }));
 
 vi.mock('../../telemetry', () => ({
@@ -37,6 +38,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { crashReporter } from 'electron';
 import { type TimeStamp } from '@flashcatcloud/browser-core';
 import { CrashCollection } from './CrashCollection';
+import { BeforeSendProcessor } from '../../BeforeSendProcessor';
+import type { BeforeSendEvent } from '../../../config';
 import { ViewContext, type MainView } from '../view';
 import { EventManager, EventKind, EventFormat, type RawRumEvent, type ServerRumEvent } from '../../../event';
 import { processMinidump } from '../../../wasm';
@@ -149,6 +152,7 @@ describe('CrashCollection', () => {
     });
 
     mfs.readdir.mockResolvedValue([]);
+    mfs.access.mockRejectedValue(Object.assign(new Error('missing marker'), { code: 'ENOENT' }));
   });
 
   afterEach(() => {
@@ -550,6 +554,16 @@ describe('CrashCollection', () => {
     expect(vi.mocked(addError)).toHaveBeenCalledWith(expect.any(Error));
   });
 
+  it('defers a dump when a previous discard decision cannot be checked', async () => {
+    mockDmpFile();
+    mfs.access.mockRejectedValueOnce(Object.assign(new Error('denied'), { code: 'EACCES' }));
+    await startAndFlush(eventManager);
+    expect(processMinidump).not.toHaveBeenCalled();
+    expect(rawRumEvents).toEqual([]);
+    expect(mfs.unlink).not.toHaveBeenCalled();
+    expect(displayError).toHaveBeenCalledOnce();
+  });
+
   it('skips non-.dmp files', async () => {
     mfs.readdir.mockResolvedValue([
       { name: 'crash.dmp', isFile: () => true, isDirectory: () => false },
@@ -841,21 +855,196 @@ describe('CrashCollection', () => {
     async function processCrash(
       sessionManager: Pick<SessionManager, 'findSession' | 'drawSession' | 'getSession' | 'setSessionHasError'>,
       findView: () => MainView | undefined = () => ({ id: 'crashed-view', startTime: VIEW_START }),
-      writtenToDisk: () => Promise<void> = () => Promise.resolve()
+      writtenToDisk: () => Promise<void> = () => Promise.resolve(),
+      beforeSend?: BeforeSendProcessor
     ) {
       mockDmpFile('crash.dmp', CRASH_TIME);
       vi.mocked(processMinidump).mockResolvedValue(createMinidumpResult());
-      eventManager.registerHandler<RawRumEvent>({
-        canHandle: (event): event is RawRumEvent => event.kind === EventKind.RAW,
-        handle: (event) => calls.push(event.data.type),
-      });
-      CrashCollection.start(eventManager, sessionManager, findView, writtenToDisk);
+      const sent: RumEvent[] = [];
+      let prepareCrash: Assembly['assembleMainRumEvent'] | undefined;
+      if (beforeSend) {
+        const hooks = createFormatHooks();
+        registerCommonContext(createTestConfiguration(), hooks, 'anonymous');
+        hooks.registerRum(({ session, viewId }) => ({
+          session: { id: session?.id ?? WITHHELD.id },
+          view: { id: viewId, url: 'electron://main-process' },
+        }));
+        prepareCrash = new Assembly(eventManager, hooks, undefined, beforeSend).assembleMainRumEvent;
+        eventManager.registerHandler<ServerRumEvent>({
+          canHandle: (event): event is ServerRumEvent => event.kind === EventKind.SERVER,
+          handle: (event) => {
+            calls.push(event.data.type);
+            sent.push(event.data);
+          },
+        });
+      } else {
+        eventManager.registerHandler<RawRumEvent>({
+          canHandle: (event): event is RawRumEvent => event.kind === EventKind.RAW,
+          handle: (event) => calls.push(event.data.type),
+        });
+      }
+      CrashCollection.start(eventManager, sessionManager, findView, writtenToDisk, prepareCrash);
       resolveWhenReady();
       await vi.advanceTimersToNextTimerAsync();
+      return sent;
     }
 
     beforeEach(() => {
       calls = [];
+    });
+
+    it.each(['ended', 'resumed', 'no history'])('discards before any release or view creation (%s)', async (state) => {
+      const manager = sessionManagerFor(
+        state === 'no history' ? undefined : WITHHELD,
+        state === 'resumed' ? WITHHELD : NEXT_SESSION
+      );
+      manager.drawSession.mockReturnValue(WITHHELD);
+      const callback = vi.fn((event: BeforeSendEvent) => event.type !== 'error' || !event.error.is_crash);
+      const flush = vi.fn();
+      await processCrash(manager, undefined, flush, new BeforeSendProcessor(callback));
+      expect(callback).toHaveBeenCalledOnce();
+      expect(callback.mock.calls[0][0]).toMatchObject({
+        type: 'error',
+        date: CRASH_TIME,
+        session: { id: WITHHELD.id },
+        error: { message: 'Application crashed', is_crash: true, fingerprint: 'SIGSEGV|app|0x100' },
+      });
+      expect(WITHHELD.hasError).toBeUndefined();
+      expect(manager.drawSession).toHaveBeenCalledTimes(state === 'no history' ? 1 : 0);
+      expect(calls).toEqual([]);
+      expect(flush).not.toHaveBeenCalled();
+      const marker = mfs.writeFile.mock.calls[0][0] as string;
+      expect(marker).toMatch(/^\/mock\/user\/_fc_discarded_crash_[a-f0-9]{64}$/);
+      expect(mfs.writeFile).toHaveBeenCalledBefore(mfs.unlink);
+      expect(mfs.unlink.mock.calls).toEqual([['/mock/crash/dumps/crash.dmp'], [marker]]);
+    });
+
+    it('only retries cleanup of a dropped crash across restarts, even without beforeSend', async () => {
+      const manager = sessionManagerFor(WITHHELD);
+      const drop = new BeforeSendProcessor(() => false);
+      mfs.unlink.mockRejectedValueOnce(new Error('EPERM'));
+      await processCrash(manager, undefined, undefined, drop);
+      const marker = mfs.writeFile.mock.calls[0][0] as string;
+      expect(mfs.unlink.mock.calls).toEqual([['/mock/crash/dumps/crash.dmp']]);
+
+      mfs.access.mockImplementation((file: string) =>
+        file === marker ? Promise.resolve() : Promise.reject(Object.assign(new Error('missing'), { code: 'ENOENT' }))
+      );
+      const callback = vi.fn(() => true);
+      mfs.unlink.mockRejectedValueOnce(new Error('EPERM'));
+      await processCrash(manager, undefined, undefined, new BeforeSendProcessor(callback));
+      expect(callback).not.toHaveBeenCalled();
+      expect(mfs.unlink).not.toHaveBeenCalledWith(marker);
+
+      mockDmpFile('moved.dmp');
+      await startAndFlush(eventManager);
+      expect(processMinidump).toHaveBeenCalledOnce();
+      expect(rawRumEvents).toEqual([]);
+      expect(calls).toEqual([]);
+      expect(mfs.unlink.mock.calls.slice(-2)).toEqual([['/mock/crash/dumps/moved.dmp'], [marker]]);
+    });
+
+    it('still processes a new dump that reuses the name of a dropped crash', async () => {
+      mfs.unlink.mockRejectedValueOnce(new Error('EPERM'));
+      await processCrash(sessionManagerFor(WITHHELD), undefined, undefined, new BeforeSendProcessor(() => false));
+      const marker = mfs.writeFile.mock.calls[0][0] as string;
+      mfs.readFile.mockResolvedValueOnce(new Uint8Array([2]));
+      await startAndFlush(eventManager);
+      expect(mfs.access.mock.calls[1][0]).not.toBe(marker);
+      expect(processMinidump).toHaveBeenCalledTimes(2);
+      expect(rawRumEvents).toHaveLength(1);
+    });
+
+    it('still deletes a dropped crash if the marker cannot be written', async () => {
+      mfs.writeFile.mockRejectedValueOnce(new Error('ENOSPC'));
+      await processCrash(sessionManagerFor(WITHHELD), undefined, undefined, new BeforeSendProcessor(() => false));
+      expect(calls).toEqual([]);
+      expect(mfs.unlink).toHaveBeenCalledExactlyOnceWith('/mock/crash/dumps/crash.dmp');
+      expect(displayError).toHaveBeenCalledOnce();
+    });
+
+    it('keeps a crash when the callback throws without passing its exception to telemetry', async () => {
+      const processor = new BeforeSendProcessor((draft) => {
+        if (draft.type === 'error') throw new Error('private');
+      });
+      const sent = await processCrash(sessionManagerFor(WITHHELD), undefined, undefined, processor);
+      expect(calls).toEqual(['setSessionHasError', 'view', 'error']);
+      expect(sent[1]).toMatchObject({ error: { message: 'Application crashed' } });
+      expect(addError).not.toHaveBeenCalled();
+      expect(displayError).toHaveBeenCalledExactlyOnceWith('beforeSend failed.');
+      expect(mfs.unlink).toHaveBeenCalledOnce();
+    });
+
+    it('keeps a crash without manufacturing a missing historical view', async () => {
+      const processor = new BeforeSendProcessor(() => true);
+      const sent = await processCrash(sessionManagerFor(WITHHELD), () => undefined, undefined, processor);
+      expect(calls).toEqual(['setSessionHasError', 'error']);
+      expect(sent[0].view.id).toBeTruthy();
+    });
+
+    it.each([true, false])('skips the callback for a discarded draw (historical=%s)', async (historical) => {
+      const skipped = { ...NEXT_SESSION, trackingType: TrackingType.NOT_TRACKED };
+      const manager = sessionManagerFor(historical ? skipped : undefined);
+      manager.drawSession.mockReturnValue(skipped);
+      const callback = vi.fn();
+      await processCrash(manager, undefined, undefined, new BeforeSendProcessor(callback));
+      expect(callback).not.toHaveBeenCalled();
+      expect(manager.drawSession).toHaveBeenCalledTimes(historical ? 0 : 1);
+      expect(calls).toEqual([]);
+      expect(mfs.unlink).toHaveBeenCalledOnce();
+    });
+
+    it.each([true, false])('filters a crash once and reuses its draw (historical=%s)', async (historical) => {
+      const manager = sessionManagerFor(historical ? WITHHELD : undefined);
+      manager.drawSession.mockReturnValue(WITHHELD);
+      const callback = vi.fn((draft: BeforeSendEvent) => {
+        calls.push('beforeSend-' + draft.type);
+        if (draft.type === 'error') {
+          draft.error.message = 'DISCARDED';
+          draft.version = 'crashed-version';
+          draft.view.name = 'crashed-view';
+          Object.assign(draft.error, { fingerprint: 'ignored', stack: 'ignored' });
+        } else {
+          return false;
+        }
+        return true;
+      });
+      const sent = await processCrash(manager, undefined, undefined, new BeforeSendProcessor(callback));
+      expect(manager.drawSession).toHaveBeenCalledTimes(historical ? 0 : 1);
+      expect(callback).toHaveBeenCalledTimes(2);
+      expect(calls).toEqual([
+        'beforeSend-error',
+        ...(historical ? ['setSessionHasError'] : []),
+        'beforeSend-view',
+        'view',
+        'error',
+      ]);
+      expect(sent[0].view.id).toBe(sent[1].view.id);
+      expect(sent[1].view.id).toBe(callback.mock.calls[0][0].view.id);
+      expect(sent[1]).toMatchObject({ version: 'crashed-version', view: { name: 'crashed-view' } });
+      expect(sent[1]).not.toMatchObject({ error: { stack: 'ignored' } });
+      expect(sent).toMatchObject([
+        { type: 'view' },
+        {
+          type: 'error',
+          date: CRASH_TIME,
+          error: { message: 'DISCARDED', is_crash: true, fingerprint: 'SIGSEGV|app|0x100' },
+        },
+      ]);
+      expect(JSON.stringify(sent)).not.toContain('beforeSendApplied');
+      expect(mfs.unlink).toHaveBeenCalledOnce();
+    });
+
+    it('keeps an accepted dump on write failure and leaves the resumed session mark to the buffer', async () => {
+      const processor = new BeforeSendProcessor(() => true);
+      await processCrash(
+        sessionManagerFor(WITHHELD, WITHHELD),
+        undefined,
+        () => Promise.reject(new Error('ENOSPC')),
+        processor
+      );
+      expect(calls).toEqual(['view', 'error']);
+      expect(mfs.unlink).not.toHaveBeenCalled();
     });
 
     it('releases a session that is over and had not reported an error, and rebuilds its view ahead of the crash', async () => {
@@ -1049,13 +1238,16 @@ describe('CrashCollection', () => {
         pastUser: User | undefined;
         currentUser: User | undefined;
         missingHistory?: boolean;
+        filter?: boolean;
       }>([
         { title: 'Alice to anonymous', pastUser: ALICE, currentUser: undefined },
         { title: 'Alice to Bob', pastUser: ALICE, currentUser: BOB },
+        { title: 'Alice to Bob with beforeSend', pastUser: ALICE, currentUser: BOB, filter: true },
         { title: 'anonymous to Bob', pastUser: undefined, currentUser: BOB },
         { title: 'Alice without email to Bob', pastUser: { id: 'alice' }, currentUser: BOB },
         { title: 'missing user history to Bob', pastUser: undefined, currentUser: BOB, missingHistory: true },
-      ])('keeps the crash-time identity on both events: $title', async ({ pastUser, currentUser, missingHistory }) => {
+      ])('keeps the crash-time identity on both events: $title', async (scenario) => {
+        const { pastUser, currentUser, missingHistory, filter } = scenario;
         vi.setSystemTime(2000);
         mockDmpFile('crash.dmp', CRASH_TIME);
         vi.mocked(processMinidump).mockResolvedValue(createMinidumpResult());
@@ -1090,7 +1282,12 @@ describe('CrashCollection', () => {
           sessionOnError: false,
         }));
         const views = await ViewContext.init(hooks);
-        new Assembly(eventManager, hooks);
+        const beforeSend = filter
+          ? new BeforeSendProcessor((draft) => {
+              if (draft.type === 'error') draft.error.message = 'masked';
+            })
+          : undefined;
+        const assembly = new Assembly(eventManager, hooks, undefined, beforeSend);
         const events: RumEvent[] = [];
         eventManager.registerHandler<ServerRumEvent>({
           canHandle: (event): event is ServerRumEvent => event.kind === EventKind.SERVER,
@@ -1100,12 +1297,14 @@ describe('CrashCollection', () => {
           eventManager,
           sessions,
           (at) => views.findView(at),
-          () => Promise.resolve()
+          () => Promise.resolve(),
+          beforeSend && assembly.assembleMainRumEvent
         );
         resolveWhenReady();
         await vi.advanceTimersToNextTimerAsync();
 
         expect(events.map((event) => event.type)).toEqual(['view', 'error']);
+        expect(events[1]).toMatchObject({ error: { message: filter ? 'masked' : 'Application crashed' } });
         for (const event of events) {
           expect(event.usr).toEqual({ ...pastUser, anonymous_id: ANONYMOUS_ID });
         }
