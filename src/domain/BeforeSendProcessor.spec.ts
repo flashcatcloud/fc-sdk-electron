@@ -334,14 +334,29 @@ describe('BeforeSendProcessor', () => {
     expect(output).toMatchObject({ context: undefined });
   });
 
-  it('keeps the event when copying still fails outside context and restores the reentry guard', () => {
+  it('drops uncopyable details, keeps views, warns once and restores the reentry guard', () => {
     const callback = vi.fn(() => false);
     const processor = new BeforeSendProcessor(callback);
     const original = createServerRumError({ context: { onRetry: () => undefined }, extra: Symbol('private') });
-    expect(processor.process(original)).toBe(original);
+    const view = Object.assign(createServerRumView(), { extra: Symbol('private') });
+    expect(processor.process(original)).toBe(DISCARDED);
+    expect(processor.process(view)).toBe(view);
     expect(callback).not.toHaveBeenCalled();
-    expect(displayError).toHaveBeenCalledExactlyOnceWith('beforeSend could not process this event.');
+    expect(displayWarn).toHaveBeenCalledExactlyOnceWith(
+      'beforeSend could not copy an event. Uncopyable detail events are dropped and views are kept.'
+    );
     expect(processor.process(createServerRumError())).toBe(DISCARDED);
+    expect(callback).toHaveBeenCalledOnce();
+  });
+
+  it('still drops uncopyable details when logging throws', () => {
+    vi.mocked(displayWarn).mockImplementationOnce(() => {
+      throw new Error('Logging failed');
+    });
+    const processor = new BeforeSendProcessor(() => true);
+    const event = createServerRumError({ extra: Symbol('private') });
+
+    expect(processor.process(event)).toBe(DISCARDED);
   });
 
   it.each(['parent', 'field'])('ignores a throwing %s getter without losing other edits', (step) => {

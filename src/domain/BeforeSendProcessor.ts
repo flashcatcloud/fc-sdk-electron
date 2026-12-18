@@ -9,6 +9,7 @@ import { warnIfInvalidOperationName } from './rum/operation';
 export class BeforeSendProcessor {
   private running = false;
   private warnedAboutReentry = false;
+  private warnedAboutCopyFailure = false;
 
   constructor(private readonly callback: NonNullable<InitConfiguration['beforeSend']>) {}
 
@@ -31,7 +32,21 @@ export class BeforeSendProcessor {
     }
     this.running = true;
     try {
-      const { source, draft } = cloneForBeforeSend(event);
+      let copy: ReturnType<typeof cloneForBeforeSend>;
+      try {
+        copy = cloneForBeforeSend(event);
+      } catch {
+        if (!this.warnedAboutCopyFailure) {
+          this.warnedAboutCopyFailure = true;
+          try {
+            displayWarn('beforeSend could not copy an event. Uncopyable detail events are dropped and views are kept.');
+          } catch {
+            // Logging failures must not bypass the discard decision.
+          }
+        }
+        return event.type === 'view' ? event : DISCARDED;
+      }
+      const { source, draft } = copy;
       const result = this.invoke(draft);
       if (result === false) {
         if (event.type !== 'view') return DISCARDED;
@@ -39,7 +54,6 @@ export class BeforeSendProcessor {
       }
       return applyChanges(source, draft);
     } catch {
-      // Never hand out the original if an application-supplied context cannot be cloned.
       displayError('beforeSend could not process this event.');
       return event;
     } finally {

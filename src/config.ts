@@ -69,7 +69,8 @@ export interface InitConfiguration {
    * To clear an existing JavaScript stack, set `event.error.stack = ''` on a non-crash error.
    * The SDK ignores `delete`, `null` and `undefined` for writable strings.
    * Return false to discard a detail event (including a crash recovered at startup).
-   * Views are retained. Throws and promises keep valid synchronous edits, so return
+   * The SDK drops detail events it cannot copy for this callback.
+   * Views are always retained. Throws and promises keep valid synchronous edits, so return
    * false explicitly if a redaction fails. Renderer events use the browser SDK's callback.
    * Synchronous stopSession() calls inside this callback are ignored with a warning.
    */

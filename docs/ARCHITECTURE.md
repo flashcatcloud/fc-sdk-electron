@@ -176,7 +176,9 @@ If `structuredClone` fails and the event has a `context`, the processor uses Bro
 `sanitize` to normalize that context once. The callback gets a detached copy of the normalized
 event. The buffer and batch use the same snapshot, so serialization cannot invoke a custom
 `toJSON` again. A context that normalizes to a primitive or array is omitted. If copying still
-fails, the processor skips the callback and keeps the original event.
+fails, the processor skips the callback and warns once per SDK instance. It keeps views
+unchanged and returns `DISCARDED` for detail events, so an uncopyable error cannot release
+a session held by `sessionOnError`.
 
 When filtering native crashes, `CrashCollection` resolves the session and view once. It calls
 `assembleMainRumEvent` with a temporary copy of the released session so an ended, withheld session

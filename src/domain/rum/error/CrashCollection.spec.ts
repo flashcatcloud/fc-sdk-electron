@@ -556,12 +556,16 @@ describe('CrashCollection', () => {
 
   it('defers a dump when a previous discard decision cannot be checked', async () => {
     mockDmpFile();
-    mfs.access.mockRejectedValueOnce(Object.assign(new Error('denied'), { code: 'EACCES' }));
+    mfs.access.mockRejectedValueOnce(
+      Object.assign(new Error('denied /mock/user/_fc_discarded_crash_private'), { code: 'EACCES' })
+    );
     await startAndFlush(eventManager);
     expect(processMinidump).not.toHaveBeenCalled();
     expect(rawRumEvents).toEqual([]);
     expect(mfs.unlink).not.toHaveBeenCalled();
-    expect(displayError).toHaveBeenCalledOnce();
+    const message = 'Crash discard marker access failed (EACCES)';
+    expect(addError).toHaveBeenCalledExactlyOnceWith(message);
+    expect(displayError).toHaveBeenCalledExactlyOnceWith(message);
   });
 
   it('skips non-.dmp files', async () => {
@@ -956,11 +960,26 @@ describe('CrashCollection', () => {
     });
 
     it('still deletes a dropped crash if the marker cannot be written', async () => {
-      mfs.writeFile.mockRejectedValueOnce(new Error('ENOSPC'));
+      mfs.writeFile.mockRejectedValueOnce(
+        Object.assign(new Error('/mock/user/_fc_discarded_crash_private'), { code: 'ENOSPC' })
+      );
       await processCrash(sessionManagerFor(WITHHELD), undefined, undefined, new BeforeSendProcessor(() => false));
       expect(calls).toEqual([]);
       expect(mfs.unlink).toHaveBeenCalledExactlyOnceWith('/mock/crash/dumps/crash.dmp');
-      expect(displayError).toHaveBeenCalledOnce();
+      const message = 'Crash discard marker writeFile failed (ENOSPC)';
+      expect(addError).toHaveBeenCalledExactlyOnceWith(message);
+      expect(displayError).toHaveBeenCalledExactlyOnceWith(message);
+    });
+
+    it('omits the marker path and digest when deleting the marker fails', async () => {
+      mfs.unlink
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(Object.assign(new Error('/mock/user/_fc_discarded_crash_private'), { code: 'EPERM' }));
+      await processCrash(sessionManagerFor(WITHHELD), undefined, undefined, new BeforeSendProcessor(() => false));
+      expect(calls).toEqual([]);
+      const message = 'Crash discard marker unlink failed (EPERM)';
+      expect(addError).toHaveBeenCalledExactlyOnceWith(message);
+      expect(displayError).toHaveBeenCalledExactlyOnceWith(message);
     });
 
     it('keeps a crash when the callback throws without passing its exception to telemetry', async () => {

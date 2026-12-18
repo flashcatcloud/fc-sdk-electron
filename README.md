@@ -477,6 +477,9 @@ if (event.type === 'error' && event.error.is_crash !== true) {
 - Keep `context` JSON-compatible. If it cannot be cloned, Browser Core normalizes it once for both
   filtering and sending. Functions and symbols can become descriptive strings. Edits to the
   callback's copy of `context` are ignored. Check each value's type before using it.
+- If the SDK still cannot copy an event, it skips the callback and warns once per SDK instance.
+  It drops errors (including recovered crashes), resources and operation steps. Views are kept
+  unchanged. A dropped error cannot release a session held by `sessionOnError`.
 - Use ASCII letters, digits, `_`, `.`, `@`, `$` and `-` in operation names. The operation API logs
   names with unsupported characters before `beforeSend` runs, so keep sensitive data out of names.
   If a replacement contains unsupported characters, the SDK warns without printing the replacement
@@ -487,10 +490,12 @@ if (event.type === 'error' && event.error.is_crash !== true) {
   When you drop a crash, the SDK records that decision before deleting the dump. If deletion
   fails, later launches use that record to retry cleanup without reporting the crash.
   If both recording the decision and deleting the dump fail, a later launch can process it again.
+  For discard marker failures, SDK telemetry and console logs include only the operation and
+  error code, omitting the local file path and dump digest.
 - Falsy options disable the callback. A truthy non-function produces an error at invocation time.
   Throws and returned promises keep valid synchronous edits. The SDK ignores asynchronous results
   and handles rejected promises to prevent another error event.
-- **Redaction can fail open.** An invalid callback, a copy failure, an invalid edit or an exception
+- **Redaction can fail open.** An invalid callback, an invalid edit or a callback exception
   can leave the original value in the batch. Catch redaction failures and return `false` for details.
   The callback cannot scrub existing batches or the original Electron minidump.
 - Renderer events use Browser SDK's `beforeSend`. The main process skips them when forwarding.

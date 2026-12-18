@@ -6,7 +6,7 @@ All notable changes to `@flashcatcloud/electron-sdk` are documented here.
 
 ### ✨ Features
 
-- Use the new synchronous `beforeSend` callback in `init()` to redact request URLs and error messages or rename custom operations (`vital.name`) before the SDK buffers or stores main-process RUM events. Return `false` to discard a resource, error (including a recovered native crash), or operation step. Views are always kept. Discarded errors do not release sessions held by `sessionOnError`.
+- Use the new synchronous `beforeSend` callback in `init()` to redact request URLs and error messages or rename custom operations (`vital.name`) before the SDK buffers or stores main-process RUM events. Return `false` to discard a resource, error (including a recovered native crash), or operation step. If the SDK cannot copy an event for the callback, it drops the detail event. Views are always kept. Discarded errors do not release sessions held by `sessionOnError`.
 
 ### 📝 Notes
 

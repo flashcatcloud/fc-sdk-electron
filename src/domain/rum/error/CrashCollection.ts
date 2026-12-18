@@ -90,7 +90,8 @@ export class CrashCollection {
           if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
             // An unreadable decision is not permission to send. Retry the check next launch.
             keepDump = true;
-            throw error;
+            reportMarkerError('access', error);
+            continue;
           }
         }
         const crashReport = await processMinidump(bytes);
@@ -114,8 +115,12 @@ export class CrashCollection {
         const report = this.prepareCrash ? this.prepareCrash({ ...raw, session: released }) : raw;
         if (report === DISCARDED) {
           // Persist the decision before deletion. Even if the write fails, still try unlink.
-          await fs.writeFile(marker, '', { flag: 'wx' });
-          discardMarker = marker;
+          try {
+            await fs.writeFile(marker, '', { flag: 'wx' });
+            discardMarker = marker;
+          } catch (error) {
+            reportMarkerError('writeFile', error);
+          }
           continue;
         }
 
@@ -203,6 +208,14 @@ function buildMainViewEvent(view: MainView, crashTime: TimeStamp): RawRumView {
   };
 }
 
+// The original filesystem error includes the user data path and the dump digest.
+function reportMarkerError(operation: 'access' | 'writeFile' | 'unlink', error: unknown): void {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  const message = `Crash discard marker ${operation} failed (${code ?? 'UNKNOWN'})`;
+  addError(message);
+  displayError(message);
+}
+
 /**
  * Delete a crash dump once it has been handled.
  *
@@ -223,8 +236,7 @@ async function discardCrashFile(filePath: string, discardMarker?: string): Promi
     try {
       await fs.unlink(discardMarker);
     } catch (error) {
-      addError(error);
-      displayError('Failed to delete crash discard marker:', error);
+      reportMarkerError('unlink', error);
     }
   }
 }
