@@ -204,6 +204,8 @@ const INTAKE_INTEGER_PATHS: Record<string, readonly string[]> = {
 const byType = (type: string) => (event: ReceivedEvent) => (event.body as { type?: string }).type === type;
 
 export class Intake {
+  /** Capture attempted RUM uploads even when simulating an unavailable intake. */
+  rumStatus: 202 | 503 = 202;
   private server: http.Server | null = null;
   private rumEvents: ReceivedEvent[] = [];
   private violations: ProtocolViolation[] = [];
@@ -302,6 +304,11 @@ export class Intake {
           this.checkRequest(req, headers);
           this.storeBody(body, headers, Object.fromEntries(forwardedUrl(req).searchParams));
 
+          if (this.rumStatus === 503) {
+            res.writeHead(503);
+            res.end();
+            return;
+          }
           res.writeHead(202, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ status: 'accepted' }));
         });

@@ -1,6 +1,6 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, expectTypeOf, vi, afterEach } from 'vitest';
 import { buildConfiguration, DEFAULT_SITE } from './config';
-import type { InitConfiguration } from './config';
+import type { BeforeSendEvent, InitConfiguration } from './config';
 
 import * as display from './tools/display';
 vi.mock('./tools/display', () => ({
@@ -19,6 +19,31 @@ describe('buildConfiguration', () => {
 
   afterEach(() => {
     vi.clearAllMocks();
+  });
+
+  describe('beforeSend', () => {
+    it('requires narrowing arbitrary context values before using them', () => {
+      expectTypeOf<NonNullable<BeforeSendEvent['context']>['allow']>().toBeUnknown();
+    });
+
+    it.each([undefined, null, false, 0, ''])('disables falsy value %j', (value) => {
+      const config = { ...DEFAULT_CONFIG, beforeSend: value } as unknown as InitConfiguration;
+      expect(buildConfiguration(config)).toMatchObject({ beforeSend: undefined });
+      expect(display.displayError).not.toHaveBeenCalled();
+    });
+
+    it('passes the callback through without invoking it at initialization', () => {
+      const beforeSend = vi.fn();
+      expect(buildConfiguration({ ...DEFAULT_CONFIG, beforeSend })?.beforeSend).toBe(beforeSend);
+      expect(beforeSend).not.toHaveBeenCalled();
+    });
+
+    it.each(['secret', {}, 1])('defers a truthy non-function %j to invocation', (value) => {
+      const config = { ...DEFAULT_CONFIG, beforeSend: value } as unknown as InitConfiguration;
+      expect(buildConfiguration(config)?.beforeSend).toBe(value);
+      expect(display.displayError).not.toHaveBeenCalled();
+      expect(display.displayWarn).not.toHaveBeenCalled();
+    });
   });
 
   describe.each([

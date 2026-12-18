@@ -59,6 +59,50 @@ test.afterEach(async ({ intake }, testInfo) => {
   await writeFile(join(captureDir, fileName), JSON.stringify(intake.getAllEvents(), null, 2));
 });
 
+test.describe('sessionOnError with main-process beforeSend', () => {
+  test.use({ sdkConfig: { ...ON_ERROR_ONLY, beforeSendScenario: 'discard' }, rumBrowserSdk: {} });
+
+  test('only the retained renderer error releases the withheld session', async ({ intake, mainPage, electronApp }) => {
+    const bridge = await mainPage.openBridgeFileWindow(electronApp);
+    await mainPage.generateManualError();
+    await settle(mainPage);
+    expect(rumEvents(intake)).toEqual([]);
+
+    await bridge.generateError('kept renderer error');
+    await settle(mainPage);
+    const errors = rumEvents(intake).filter((event) => event.type === 'error') as unknown as RumErrorEvent[];
+    expect(errors.map((event) => event.error.message)).toEqual([expect.stringContaining('kept renderer error')]);
+    expect(rumEvents(intake).some((event) => event.session.sampled_for_error)).toBe(true);
+  });
+});
+
+test.describe('sessionOnError with stopSession inside beforeSend', () => {
+  test.use({ sdkConfig: { ...ON_ERROR_ONLY, beforeSendScenario: 'stop-session' } });
+
+  test('keeps the operation withheld until an accepted error and allows stopping afterwards', async ({
+    intake,
+    mainPage,
+  }) => {
+    const id = await mainPage.getBridgeSessionId();
+    expect(id).toBeTruthy();
+    await mainPage.startOperation('logout');
+    await mainPage.flushTransport();
+    expect(rumEvents(intake)).toEqual([]);
+    expect(await mainPage.getBridgeSessionId()).toBe(id);
+
+    await mainPage.generateManualError();
+    await mainPage.stopSessionWithoutInput();
+    await mainPage.flushTransport();
+    expect(await mainPage.getBridgeSessionId()).toBe('');
+    const events = rumEvents(intake);
+    expect(events.find((event) => event.type === 'error')).toMatchObject({ session: { id } });
+    expect(events.find((event) => event.type === 'vital')).toMatchObject({
+      session: { id },
+      vital: { name: 'edited' },
+    });
+  });
+});
+
 test.describe('sessionOnError', () => {
   test.use({ sdkConfig: ON_ERROR_ONLY, rumBrowserSdk: {} });
   // Each scenario sleeps past the release jitter more than once, which leaves little of the default

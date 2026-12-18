@@ -185,6 +185,52 @@ Chromium actually report — which differs between a packaged (asar) and an unpa
 > `app:///dist/…`) — `url.Parse("app:///dist/main.js").Path` is `/dist/main.js`, which is what the
 > upload stores the sourcemap under.
 
+## 3f. `beforeSend`
+
+Use a test application and a **synthetic** token. Run the control and the filtered case with separate
+`userData` directories and full sampling. Use a request whose trace includes a query string.
+The stock Node HTTP instrumentation can omit it. The local test in
+`e2e/scenarios/before-send.scenario.ts` uses a test-only HTTP span hook to include the query in both runs.
+
+- [ ] In a fresh Electron project, install the published SDK version. Check the public
+      `BeforeSendEvent` type. Verify TypeScript requires narrowing `event.context?.allow`
+      before calling a method on it.
+- [ ] Compile the [README example for clearing a JavaScript stack](../README.md#beforesend)
+      with `strictNullChecks` both on and off. In both cases, the example should compile and
+      TypeScript should reject writes to `stack` and `fingerprint` when `is_crash === true`.
+- [ ] Without `beforeSend`, request `/status/200?id=100&token=test-secret-123` from the main process.
+      Verify the resource event contains both parameters. If it lacks the query, choose a trace
+      that includes it before continuing.
+- [ ] Enable the [README callback](../README.md#beforesend). Repeat the request.
+      The business server still receives both parameters and returns 200.
+- [ ] Temporarily return 503 from the test upload proxy. Inspect `.tmp` and `.log` files in
+      `<userData>/rum`. Locate the resource with `id=100` and record its `resource.id`.
+      Search all batches for `test-secret-123` and confirm there are no matches.
+- [ ] Restore uploads and look up that resource in the console or backend. Its stored URL retains
+      `id=100` and omits `token`. A 202 response alone does not establish ingestion.
+- [ ] Return 404 and then 200 for two business requests. Confirm both responses reach the app,
+      only the 200 resource reaches intake, and the view counts one resource.
+- [ ] Override `service` and `version` on one resource. Verify the next event keeps the configured
+      values. A vital ignores these overrides. A view renamed before returning `false` is retained.
+- [ ] In `beforeSend`, rename `checkout` to `test/alias`. Verify the callback's warning omits both
+      names and the SDK sends the alias to the test intake.
+- [ ] Confirm an invalid callback allows initialization. Throw after a valid edit, then repeat with
+      a rejected promise. Check the edits survive and no extra error event is collected.
+- [ ] On a second launch, filter a native crash by its assembled fields. Verify no view is rebuilt
+      for a discarded crash. For a retained crash, verify one error callback and the original stack
+      and fingerprint. A required rebuilt view has its own callback.
+- [ ] Prevent deletion of a discarded dump while keeping `userData` writable. Allow deletion again
+      and relaunch without a callback. Verify the dump and marker disappear and no crash is sent.
+- [ ] Drop a main-process error in a session held by `sessionOnError`. It should stay buffered
+      until an accepted error occurs. Verify the discarded error is absent after the release.
+- [ ] Call `stopSession()` synchronously inside the callback for an operation in a withheld session.
+      Check for a warning and no uploads. Report an accepted error, then call `stopSession()`
+      outside the callback. The operation and error should arrive with the same session ID.
+- [ ] Give a nested context value a `toJSON()` that returns a different string on each call.
+      Confirm it runs once and the stored value matches the value seen by the callback.
+- [ ] Run the startup request scenario in `e2e/scenarios/before-send.scenario.ts`. Verify that
+      only the request exported after the main view is ready produces a resource.
+
 ## 4. Console verification
 
 - [ ] Events are queryable in the FlashCat RUM console for the target application
