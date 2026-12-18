@@ -474,9 +474,13 @@ if (event.type === 'error' && event.error.is_crash !== true) {
   To prevent recursion, the SDK drops events reported synchronously inside the callback and warns
   once per SDK instance. If you defer reporting until the callback returns, make sure the callback
   skips those events so it doesn't report them again in a loop.
+- Avoid making HTTP requests inside `beforeSend`. If you must send an audit request, skip the
+  audit endpoint's resource events in the callback to avoid triggering another request in a loop.
 - Keep `context` JSON-compatible. If it cannot be cloned, Browser Core normalizes it once for both
   filtering and sending. Functions and symbols can become descriptive strings. Edits to the
   callback's copy of `context` are ignored. Check each value's type before using it.
+- Redact sensitive data before passing `context` to the SDK. A custom `toJSON(key)` method can
+  return different values depending on the key, so don't rely on it for redaction.
 - If the SDK still cannot copy an event, it skips the callback and warns once per SDK instance.
   It drops errors (including recovered crashes), resources and operation steps. Views are kept
   unchanged. A dropped error cannot release a session held by `sessionOnError`.
