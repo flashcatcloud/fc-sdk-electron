@@ -136,6 +136,20 @@ describe('BatchConsumer', () => {
 
       expect(fetch).not.toHaveBeenCalled();
     });
+
+    it.each([
+      ['zero-filled', '\0'.repeat(64)],
+      ['cut in the middle of its only line', '{"type":"view","ses'],
+    ])('should delete a %s log file without calling fetch', async (_, content) => {
+      fsMocks.readdir.mockResolvedValue(['broken.log', 'good.log']);
+      fsMocks.readFile.mockResolvedValueOnce(content).mockResolvedValueOnce('{"event":"data"}');
+
+      await consumer.upload();
+
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(fetch).mock.calls[0][1]?.body).toBe('{"event":"data"}');
+      expect(fsMocks.unlink).toHaveBeenCalledWith(path.join(config.trackPath, 'broken.log'));
+    });
   });
 
   describe('error handling', () => {
