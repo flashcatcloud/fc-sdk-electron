@@ -2,11 +2,15 @@
 
 All notable changes to `@flashcatcloud/electron-sdk` are documented here.
 
-## [Unreleased]
+## [0.6.0]
 
 ### ✨ Features
 
 - Use the new synchronous `beforeSend` callback in `init()` to redact request URLs and error messages or rename custom operations (`vital.name`) before the SDK buffers or stores main-process RUM events. Return `false` to discard a resource, error (including a recovered native crash), or operation step. If the SDK cannot copy an event for the callback, it drops the detail event. Views are always kept. Discarded errors do not release sessions held by `sessionOnError`.
+
+### 🐛 Bug Fixes
+
+- A batch file on disk with no readable event in it, such as a zero-filled or cut-short file, is now deleted. The SDK used to send an empty request for it, which the intake refused with a 400, and repeated it on every upload cycle (10 seconds by default), across restarts too. Events in other batch files were not affected.
 
 ### 📝 Notes
 
