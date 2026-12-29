@@ -1,6 +1,11 @@
 import { beforeEach, describe, it, expect, vi } from 'vitest';
 import { DISCARDED, SKIPPED, type TimeStamp } from '@flashcatcloud/browser-core';
 import { Assembly } from './Assembly';
+import { BeforeSendProcessor } from '../domain/BeforeSendProcessor';
+import { ErrorCollection } from '../domain/rum/error';
+import { OperationCollection } from '../domain/rum/operation';
+import { StackPathNormalizer } from '../domain/StackPathNormalizer';
+import * as display from '../tools/display';
 import { createFormatHooks, type FormatHooks } from './hooks';
 import { registerCommonContext } from './commonContext';
 import {
@@ -103,6 +108,113 @@ describe('Assembly', () => {
     expect(serverEvents).toHaveLength(1);
     const rumEvent = serverEvents[0].data as RumEvent;
     expect(rumEvent.date).toBe(42);
+  });
+});
+
+describe('Assembly — beforeSend', () => {
+  it('exposes the assembled context and limits changes to one event', () => {
+    const manager = new EventManager();
+    const hooks = createFormatHooks();
+    registerCommonContext(createTestConfiguration({ service: 'original' }), hooks, 'device');
+    hooks.registerRum(() => ({ session: { id: 'session' }, view: { id: 'view', url: 'electron://main-process' } }));
+    const received: ServerEvent[] = [];
+    const processor = new BeforeSendProcessor((event) => {
+      if (event.type === 'error' && received.length === 0 && event.session.id === 'session') {
+        event.service = 'overridden';
+        event.version = 'new';
+        event.view.url = 'electron://other';
+      }
+    });
+    new Assembly(manager, hooks, undefined, processor);
+    manager.registerHandler<ServerEvent>({
+      canHandle: (event): event is ServerEvent => event.kind === EventKind.SERVER,
+      handle: (event) => received.push(event),
+    });
+    const raw: RawRumEvent = {
+      kind: EventKind.RAW,
+      source: EventSource.MAIN,
+      format: EventFormat.RUM,
+      data: RAW_ERROR_DATA,
+    };
+    manager.notify([raw, raw]);
+    expect(received.map((event) => event.data)).toMatchObject([
+      { service: 'overridden', version: 'new', view: { id: 'view', url: 'electron://other' } },
+      { service: 'original', view: { id: 'view', url: 'electron://main-process' } },
+    ]);
+  });
+
+  it('warns once and drops only nested addError and startOperation events', ({ onTestFinished }) => {
+    const manager = new EventManager();
+    const errors = new ErrorCollection(manager, new StackPathNormalizer(false, undefined));
+    const { addError } = errors.getApi();
+    const { startOperation } = new OperationCollection(manager).getApi();
+    const warn = vi.spyOn(display, 'displayWarn').mockImplementation(() => undefined);
+    onTestFinished(() => {
+      errors.stop();
+      warn.mockRestore();
+    });
+
+    const callback = vi.fn(() => {
+      addError(new Error('private error'));
+      startOperation('private-operation');
+    });
+    new Assembly(manager, createFormatHooks(), undefined, new BeforeSendProcessor(callback));
+    const received: ServerEvent[] = [];
+    manager.registerHandler<ServerEvent>({
+      canHandle: (event): event is ServerEvent => event.kind === EventKind.SERVER,
+      handle: (event) => received.push(event),
+    });
+
+    startOperation('outer');
+    addError(new Error('later'));
+    startOperation('later');
+    expect(callback).toHaveBeenCalledTimes(3);
+    expect(received.map((event) => event.data)).toMatchObject([
+      { type: 'vital', vital: { name: 'outer' } },
+      { type: 'error', error: { message: 'later' } },
+      { type: 'vital', vital: { name: 'later' } },
+    ]);
+    expect(warn).toHaveBeenCalledExactlyOnceWith(
+      'Events reported synchronously inside beforeSend are dropped to prevent recursion.'
+    );
+  });
+
+  it('filters only sampled main-process details before notifying downstream consumers', () => {
+    const manager = new EventManager();
+    const hooks = createFormatHooks();
+    const callback = vi.fn(() => false);
+    const received: ServerEvent[] = [];
+    const raw: RawRumEvent = {
+      kind: EventKind.RAW,
+      source: EventSource.MAIN,
+      format: EventFormat.RUM,
+      data: RAW_ERROR_DATA,
+    };
+    new Assembly(manager, hooks, undefined, new BeforeSendProcessor(callback));
+    manager.registerHandler<ServerEvent>({
+      canHandle: (event): event is ServerEvent => event.kind === EventKind.SERVER,
+      handle: (event) => received.push(event),
+    });
+    const sample = hooks.registerRum(() => DISCARDED);
+    manager.notify(raw);
+    sample.unregister();
+    expect(callback).not.toHaveBeenCalled();
+    manager.notify(raw);
+    expect(callback).toHaveBeenCalledOnce();
+    expect(received).toEqual([]);
+
+    hooks.registerRum(() => ({ session: { id: 'session' }, _dd: { format_version: 2 } }));
+    manager.notify({ ...raw, source: EventSource.RENDERER });
+    manager.notify({
+      ...raw,
+      format: EventFormat.TELEMETRY,
+      data: { type: 'telemetry', telemetry: { type: 'log', status: 'debug', message: 'debug' } },
+    });
+    expect(callback).toHaveBeenCalledOnce();
+    expect(received.map((event) => event.data)).toMatchObject([
+      { type: 'error', error: { message: 'test' } },
+      { type: 'telemetry', telemetry: { message: 'debug' } },
+    ]);
   });
 });
 

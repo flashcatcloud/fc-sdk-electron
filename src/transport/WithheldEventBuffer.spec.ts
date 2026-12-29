@@ -9,7 +9,10 @@ vi.mock('../domain/telemetry', async (importOriginal) => ({
 
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { generateUUID, type TimeStamp } from '@flashcatcloud/browser-core';
-import { EventKind, EventManager, LifecycleKind } from '../event';
+import { EventFormat, EventKind, EventManager, EventSource, LifecycleKind, type ServerRumEvent } from '../event';
+import { Assembly, createFormatHooks } from '../assembly';
+import { BeforeSendProcessor } from '../domain/BeforeSendProcessor';
+import * as display from '../tools/display';
 import type { RumEvent } from '../domain/rum';
 import { type Session, TrackingType } from '../domain/session';
 import { addTelemetryDebug } from '../domain/telemetry';
@@ -118,6 +121,47 @@ describe('WithheldEventBuffer', () => {
   });
 
   describe('a withheld session', () => {
+    it('does not release held events when beforeSend cannot copy an error', ({ onTestFinished }) => {
+      const warn = vi.spyOn(display, 'displayWarn').mockImplementation(() => undefined);
+      onTestFinished(() => warn.mockRestore());
+      const callback = vi.fn(() => true);
+      const hooks = createFormatHooks();
+      hooks.registerRum(() => ({ session: { id: SESSION_ID }, view: { id: MAIN_VIEW } }));
+      new Assembly(eventManager, hooks, undefined, new BeforeSendProcessor(callback));
+      eventManager.registerHandler<ServerRumEvent>({
+        canHandle: (event): event is ServerRumEvent => event.kind === EventKind.SERVER,
+        handle: (event) => buffer.collect(event.data),
+      });
+      const held = view(MAIN_VIEW, Date.now());
+      buffer.collect(held);
+      // Fail both the initial copy and the retry without relying on V8's stack limit.
+      const clone = vi.spyOn(globalThis, 'structuredClone').mockImplementation(() => {
+        throw new RangeError('Maximum call stack size exceeded');
+      });
+      onTestFinished(() => clone.mockRestore());
+      eventManager.notify({
+        kind: EventKind.RAW,
+        source: EventSource.MAIN,
+        format: EventFormat.RUM,
+        data: {
+          type: 'error',
+          context: { nested: { value: 'private' } },
+          error: { id: '1', message: 'private', source: 'custom', handling: 'handled' },
+        },
+      });
+      vi.advanceTimersByTime(RELEASE_DELAY);
+      expect(clone).toHaveBeenCalledTimes(2);
+      expect(warn).toHaveBeenCalledOnce();
+      expect(callback).not.toHaveBeenCalled();
+      expect(setSessionHasError).not.toHaveBeenCalled();
+      expect(forwarded).toEqual([]);
+
+      const retained = error();
+      buffer.collect(retained);
+      vi.advanceTimersByTime(RELEASE_DELAY);
+      expect(forwarded).toEqual([held, retained]);
+    });
+
     it('forwards nothing until an error is reported', () => {
       buffer.collect(view(MAIN_VIEW, 1));
       buffer.collect(detail('action'));

@@ -7,7 +7,7 @@ import type { RawRumVital } from '../rawRumData.types';
 // browser-core fork does not re-export this helper, so it is inlined here to keep
 // the SDK's only build-time dependency on the fork's public API surface. Like the
 // upstream helper, arrays are NOT treated as indexable option objects.
-function isIndexableObject(value: unknown): value is { [key: string]: unknown } {
+function isIndexableObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
@@ -176,17 +176,22 @@ const VALID_OPERATION_NAME_REGEX = /^[\w.@$-]*$/;
 // warn but still emit so the backend (source of truth on the enum policy) gets to decide.
 const VALID_FAILURE_REASONS: readonly FailureReason[] = ['error', 'abandoned', 'other'];
 
+export function warnIfInvalidOperationName(method: OperationMethod | 'beforeSend', name: string): void {
+  if (!VALID_OPERATION_NAME_REGEX.test(name)) {
+    // Preserve the operation API's diagnostic without exposing names supplied by beforeSend.
+    const originalName = method === 'beforeSend' ? '' : ` '${name}'`;
+    displayWarn(
+      `${method}: operation name${originalName} does not match the backend-accepted pattern [\\w.@$-]* (letters, digits, _ . @ $ -). The event will still be sent and may be rejected by the backend.`
+    );
+  }
+}
+
 function validateArgs(method: OperationMethod, name: unknown, options: unknown, failureReason?: unknown): boolean {
   if (!isValidString(name)) {
     displayError(`${method}: operation name cannot be empty or blank. Event will not be sent.`);
     return false;
   }
-  if (!VALID_OPERATION_NAME_REGEX.test(name)) {
-    // Warn but do not drop — the backend decides on character-set policy.
-    displayWarn(
-      `${method}: operation name '${name}' does not match the backend-accepted pattern [\\w.@$-]* (letters, digits, _ . @ $ -). The event will still be sent and may be rejected by the backend.`
-    );
-  }
+  warnIfInvalidOperationName(method, name);
   if (options !== undefined && !isIndexableObject(options)) {
     displayError(`${method}: options must be an object when provided. Event will not be sent.`);
     return false;

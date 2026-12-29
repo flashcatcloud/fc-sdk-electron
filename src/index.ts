@@ -13,6 +13,7 @@ import { RendererRegistry } from './domain/RendererRegistry';
 import { ViewTimingCorrector } from './domain/ViewTimingCorrector';
 import { WindowVisibilityTracker } from './domain/WindowVisibilityTracker';
 import { StackPathNormalizer } from './domain/StackPathNormalizer';
+import { BeforeSendProcessor } from './domain/BeforeSendProcessor';
 import type { ErrorOptions, FailureReason, FeatureOperationOptions } from './domain/rum';
 import { callMonitored, startTelemetry } from './domain/telemetry';
 import { EventManager } from './event';
@@ -20,9 +21,10 @@ import { BridgeHandler } from './bridge';
 import { Transport } from './transport';
 import { Tracing } from './domain/tracing/Tracing';
 import { SpanProcessor } from './domain/tracing/SpanProcessor';
+import { displayWarn } from './tools/display';
 import { isElectronSupported } from './tools/electronSupport';
 
-let sessionManager: SessionManager | undefined;
+let stopCurrentSession: (() => void) | undefined;
 let eventManager: EventManager | undefined;
 let transport: Transport | undefined;
 let rumApi: ReturnType<RumCollection['getApi']> | undefined;
@@ -70,7 +72,15 @@ export async function init(configuration: InitConfiguration): Promise<boolean> {
   const remote = await RemoteConfiguration.init(config);
   remoteConfiguration = remote;
   const manager = await SessionManager.start(eventManager, hooks, () => remote.getSampling());
-  sessionManager = manager;
+  const beforeSend = config.beforeSend && new BeforeSendProcessor(config.beforeSend);
+  stopCurrentSession = () => {
+    // Expiring here would settle the withheld session before the current event reaches its buffer.
+    if (beforeSend?.isRunning) {
+      displayWarn('stopSession() is ignored inside beforeSend.');
+      return;
+    }
+    manager.expire();
+  };
   // Before anything is collected: a resumed session may have to end under what the previous launch kept.
   remote.applyKept(manager);
 
@@ -82,7 +92,7 @@ export async function init(configuration: InitConfiguration): Promise<boolean> {
     new WindowVisibilityTracker(rendererRegistry);
   }
 
-  new Assembly(eventManager, hooks, getUserAt);
+  const assembly = new Assembly(eventManager, hooks, getUserAt, beforeSend);
   // Only the fields the renderer bridge reads: they are returned over a synchronous IPC channel,
   // which can carry structured-cloneable data only — a callback would throw there. The session id
   // is read through a getter rather than captured, because it changes as the session is renewed.
@@ -101,16 +111,24 @@ export async function init(configuration: InitConfiguration): Promise<boolean> {
   );
   new UserActivityTracker(eventManager);
 
+  const createdTransport = await Transport.create(config, eventManager, manager);
+  transport = createdTransport;
+  const rum = await RumCollection.start(
+    eventManager,
+    hooks,
+    rendererRegistry,
+    stackPathNormalizer,
+    manager,
+    () => createdTransport.flushToDisk(),
+    beforeSend && assembly.assembleMainRumEvent
+  );
+  rumApi = rum.getApi();
+
+  // Only consume exported spans once the view hooks can associate or discard them. Otherwise
+  // a startup request can reach beforeSend without the required view.
   if (tracing.enabled) {
     new SpanProcessor(eventManager, hooks, config);
   }
-
-  const createdTransport = await Transport.create(config, eventManager, manager);
-  transport = createdTransport;
-  const rum = await RumCollection.start(eventManager, hooks, rendererRegistry, stackPathNormalizer, manager, () =>
-    createdTransport.flushToDisk()
-  );
-  rumApi = rum.getApi();
 
   // With the remote configuration, at the end and never awaited beyond the read of what an
   // earlier launch left undelivered: the daily active beacon. It is not gated on the sampling
@@ -142,10 +160,10 @@ function getActiveSessionId(manager: SessionManager): string {
 }
 
 /**
- * Stop the current session
+ * Stop the current session. Synchronous calls from beforeSend are ignored with a warning.
  */
 export function stopSession(): void {
-  callMonitored(() => sessionManager?.expire());
+  callMonitored(() => stopCurrentSession?.());
 }
 
 /**
@@ -305,7 +323,7 @@ export function _generateTelemetryError() {
   });
 }
 
-export type { InitConfiguration } from './config';
+export type { BeforeSendEvent, InitConfiguration } from './config';
 export type { User } from './domain/UserContext';
 export type {
   FailureReason,
