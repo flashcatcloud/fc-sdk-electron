@@ -62,19 +62,9 @@ export class BatchConsumer {
     }
   }
 
-  /** Parses a batch file's JSON lines and POSTs them to the intake. Deletes the file on success. */
+  /** Parses a batch file's JSON lines and POSTs them to the intake. Deletes the file on success, or when it holds no event. */
   private async uploadBatch(filePath: string) {
     const lines = await this.readBatchFile(filePath);
-
-    if (lines.length === 0) {
-      try {
-        await fs.unlink(filePath);
-      } catch {
-        // Ignore deletion errors for empty files
-      }
-      return true;
-    }
-
     const events = lines
       .map((line) => {
         try {
@@ -84,6 +74,17 @@ export class BatchConsumer {
         }
       })
       .filter((item) => item !== null);
+
+    // Nothing to send: the file is empty, or none of its lines can be parsed. Sending an empty body
+    // would be refused, and the file, kept for a retry, would be sent again on every upload cycle.
+    if (events.length === 0) {
+      try {
+        await fs.unlink(filePath);
+      } catch {
+        // Ignore deletion errors for files with nothing to send
+      }
+      return true;
+    }
 
     // FlashCat intake expects newline-delimited JSON (one event per line) with a
     // `text/plain` content type — NOT a JSON array. Sending `application/json` or a
